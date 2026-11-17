@@ -49,10 +49,29 @@ vibe [tool] [label] [args...]
 - `vibe --ls`   / `-l`       list sessions on the home node
 - `vibe --kill NAME` / `-k`  kill a session
 - `vibe --rename OLD LBL`/`-r` rename (keeps the `tool-` prefix)
+- `vibe --revive NAME`       reopen the tool in a pane where it died (see below)
 - `vibe mon`                 live agent + job monitor (see below)
 
 Sessions are named `<tool>-<label>` (or `<tool>-<n>` when unnamed). Attaching uses
 `tmux attach -d` so you never get two differently-sized clients garbling the redraw.
+
+## When the tool crashes
+
+If the shared filesystem drops out under a login node, every program run from
+`/storage` (the Claude Code binary included) dies with `Bus error` (SIGBUS), and the
+pane is left with the tty in raw mode, the cursor hidden and mouse reporting on. It looks
+dead even though the shell behind it still runs.
+
+A pane started by `vibe` catches this: when the tool is killed by a signal it resets the
+terminal modes, prints which signal, and waits. Press Enter to reopen it in the same
+folder with its resume picker (`claude --resume`, `codex resume`; other tools are rerun
+as they were), or `s` + Enter for a plain shell. A normal exit (or Ctrl-C) drops to a
+shell as before. It uses the picker rather than `--continue` because several sessions
+often share one project folder, and "the most recent conversation" may belong to another.
+
+For a pane started before this existed, or after choosing the plain shell, run
+`vibe --revive claude-myproj`: it replaces the idle pane with the same recovery loop in
+the pane's folder and attaches. It refuses a pane that still has something running.
 
 ## vibe mon
 

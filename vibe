@@ -10,6 +10,12 @@
 # Sessions for a tool are named <tool>-<label> (or <tool>-N when auto-numbered).
 # `vibe claude` with sessions present shows a menu of them + a "new" entry.
 #
+# If the tool is killed by a signal (e.g. SIGBUS when /storage drops out), the pane
+# resets its terminal modes and offers to reopen it (`claude --resume`, `codex resume`)
+# in the same directory, so the session never has to be killed.
+#   vibe --revive claude-myproj   do the same for a pane whose tool is gone (older
+#                                 sessions, or after choosing the plain shell)
+#
 # All sessions live on one node ($HOME_NODE) so they survive reconnects and
 # landing on a different login node. Set HOME_NODE="" to use the current node.
 
@@ -47,8 +53,76 @@ fi
 
 # --- from here we're on the session's home node ---
 
+enter() {       # $1 = session name (switch if inside tmux, else attach)
+  # attach -d detaches any stale/other client first, so you never end up with
+  # two differently-sized clients on one session (the usual cause of garbled,
+  # misaligned redraws when reconnecting from a different place).
+  if [[ -n "${TMUX:-}" ]]; then exec tmux switch-client -t "=$1"; else exec tmux attach -d -t "=$1"; fi
+}
+
+# Quoted command that reopens a tool's earlier conversations (a picker, since several
+# sessions can share one project folder and "the most recent" may be another one's).
+resume_cmd() {  # $1 = tool, rest = its original args
+  case "$1" in
+    claude) printf '%q ' claude --resume ;;
+    codex)  printf '%q ' codex resume ;;
+    *)      printf '%q ' "$@" ;;
+  esac
+}
+
+# Command run inside a tool pane: run the tool; on a normal exit drop to a shell as
+# before. If the tool is killed by a signal, put the pane back into a usable state
+# (the tool can die with the tty in raw mode, cursor hidden, mouse reporting,
+# bracketed paste or extended keys still on, which makes the pane look dead), then
+# wait for Enter and reopen it with the resume command in the same folder.
+# The loop lives in the tmux command string (memory), not in a script on GPFS, so it
+# survives /storage dropping out under the tool: when a login node briefly loses
+# GPFS, every program run from /storage dies with SIGBUS, and a follow-up
+# `exec $SHELL` hits "Stale file handle" on ~/.bashrc. `cd` by path after the wait
+# picks up a fresh handle. SIGINT (130) counts as a normal exit.
+wrap() {        # $1 = quoted first command, $2 = quoted resume command
+  printf 'c=(%s); r=(%s)\n' "$1" "$2"
+  cat <<'EOF'
+d=$PWD
+while :; do
+  "${c[@]}"; rc=$?
+  stty sane 2>/dev/null
+  printf '\e[?25h\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[?1015l\e[?2004l\e[?1004l\e[?1049l\e[?1l\e>\e[<u\e[>4;0m\r\n'
+  (( rc < 128 || rc == 130 )) && break
+  printf '\n[vibe] %s died from signal %d at %s.\n' "${c[0]}" $((rc - 128)) "$(date +%H:%M:%S)"
+  while :; do
+    printf '[vibe] Enter = reopen with "%s" in %s, s + Enter = plain shell: ' "${r[*]}" "$d"
+    read -r a || break 2
+    [[ $a == s* ]] && break 2
+    cd -- "$d" 2>/dev/null && break
+    printf '[vibe] %s is not reachable yet, wait a moment.\n' "$d"
+  done
+  c=("${r[@]}")
+done
+cd -- "$d" 2>/dev/null
+exec "$SHELL"
+EOF
+}
+
 # Management subcommands (run after the hop, so they act on $HOME_NODE):
 case "$tool" in
+  --revive)
+    s="${1:?usage: vibe --revive <session>}"
+    tmux has-session -t "=$s" 2>/dev/null || { echo "vibe: no session '$s'" >&2; exit 1; }
+    IFS=$'\t' read -r ppid pdead pdir < <(tmux display-message -p -t "=$s:" \
+      $'#{pane_pid}\t#{pane_dead}\t#{pane_current_path}')
+    # Only replace a pane that is dead or sits at an idle shell; never kill a running tool.
+    if [[ "$pdead" != 1 ]] && pgrep -P "$ppid" >/dev/null; then
+      echo "vibe: '$s' is still running $(ps -o comm= --ppid "$ppid" | head -1); not touching it." >&2
+      exit 1
+    fi
+    t="${s%%-*}"
+    cmd=(); dirarg=()
+    if [[ "$t" != "$s" && "$t" != work ]]; then cmd=("$(wrap "$(resume_cmd "$t")" "$(resume_cmd "$t")")"); fi
+    if [[ -n "$pdir" ]]; then dirarg=(-c "$pdir"); fi
+    tmux respawn-pane -k -t "=$s:" "${dirarg[@]}" "${cmd[@]}"
+    echo "vibe: revived '$s' in ${pdir:-its start folder}" >&2
+    enter "$s" ;;
   --mon|mon|-m)
     export VIBE_HOME_SHORT="$HOME_SHORT"
     exec python3 "$(dirname "$(readlink -f "$0")")/vibe-mon" "$@" ;;
@@ -69,23 +143,17 @@ label=""
 if [[ $# -gt 0 ]]; then label="${1//[^a-zA-Z0-9_-]/_}"; shift; fi
 
 # Command that runs inside a *new* session. Empty = plain shell.
-# Run the tool, then drop to a shell so the session survives when it exits.
+# Run the tool, then drop to a shell so the session survives when it exits (see wrap).
 if [[ "$tool" == "work" ]]; then
   INNER=""
 else
-  INNER="$(printf '%q ' "$tool" "$@"); exec \$SHELL"
+  INNER="$(wrap "$(printf '%q ' "$tool" "$@")" "$(resume_cmd "$tool" "$@")")"
 fi
 
 # Every -t below uses "=name": tmux otherwise falls back to PREFIX matching, so a missing
 # claude-foo would silently resolve to claude-foo-bar (wrong attach, or --kill of the wrong one).
 new_session() { # $1 = session name
   if [[ -z "$INNER" ]]; then tmux new -d -s "$1"; else tmux new -d -s "$1" "$INNER"; fi
-}
-enter() {       # $1 = session name (switch if inside tmux, else attach)
-  # attach -d detaches any stale/other client first, so you never end up with
-  # two differently-sized clients on one session (the usual cause of garbled,
-  # misaligned redraws when reconnecting from a different place).
-  if [[ -n "${TMUX:-}" ]]; then exec tmux switch-client -t "=$1"; else exec tmux attach -d -t "=$1"; fi
 }
 ensure_enter() { # $1 = session name
   tmux has-session -t "=$1" 2>/dev/null || new_session "$1"
