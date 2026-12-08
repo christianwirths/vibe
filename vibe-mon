@@ -828,8 +828,51 @@ def build(width):
     panels.append([c(CYN, " NODES"), "  " + "  ".join(cells)])
 
     body = columnize(panels, width)
-    footer = ["", c(DIM, f" q quit   idle {c(GRN,'*')} {c(GRY,'fresh')} {c(YEL,'>'+str(int(0.6*CACHE_TTL/60))+'m')} {c(RED,'>'+str(int(0.85*CACHE_TTL/60))+'m')}  cache {int(CACHE_TTL/60)}m")]
+    footer = ["", c(DIM, f" q quit  scroll: arrows/wheel   idle {c(GRN,'*')} {c(GRY,'fresh')} {c(YEL,'>'+str(int(0.6*CACHE_TTL/60))+'m')} {c(RED,'>'+str(int(0.85*CACHE_TTL/60))+'m')}  cache {int(CACHE_TTL/60)}m")]
     return header + [""] + body + footer
+
+HEADER_ROWS = 2   # title + rule stay pinned while the body scrolls
+MOUSE_ON, MOUSE_OFF = "\033[?1000h\033[?1006h", "\033[?1000l\033[?1006l"
+_KEY = re.compile(r"\033\[<(\d+);\d+;\d+[mM]|\033\[[0-9;]*[~A-Za-z]|\033O[A-Za-z]|.", re.S)
+
+def vclip(s, w):
+    """Cut a coloured line to visible width w (a wrapped line would shift every row below)."""
+    if vislen(s) <= w:
+        return s
+    out, n = [], 0
+    for tok in re.split(r"(\033\[[0-9;]*m)", s):
+        if tok.startswith("\033["):
+            out.append(tok)
+        else:
+            take = tok[:max(0, w - n)]
+            out.append(take); n += len(take)
+    return "".join(out) + "\033[0m"
+
+def scroll_keys(data, off, page, mouse):
+    """Apply keys / mouse-wheel events to the scroll offset -> (off, mouse, quit)."""
+    for m in _KEY.finditer(data):
+        k = m.group(0)
+        if m.group(1) is not None:                 # SGR mouse report; 64 = wheel up, 65 = down
+            b = int(m.group(1))
+            if b & 64 and (b & 3) in (0, 1):
+                off += 3 if b & 1 else -3
+        elif k in ("q", "Q"):
+            return off, mouse, True
+        elif k in ("\033[A", "\033OA", "k"):
+            off -= 1
+        elif k in ("\033[B", "\033OB", "j"):
+            off += 1
+        elif k in ("\033[5~", "b", "u"):
+            off -= page
+        elif k in ("\033[6~", " ", "d"):
+            off += page
+        elif k in ("\033[H", "\033OH", "\033[1~", "g"):
+            off = 0
+        elif k in ("\033[F", "\033OF", "\033[4~", "G"):
+            off = 10 ** 9                          # clamped to the bottom when drawn
+        elif k in ("m", "M"):
+            mouse = not mouse
+    return off, mouse, False
 
 def main():
     interval = 3.0
@@ -838,36 +881,73 @@ def main():
             interval = max(1.0, float(a)); break
         except Exception:
             pass
-    istty = sys.stdin.isatty() and sys.stdout.isatty()
-    old = None
-    if istty:
-        import termios, tty
-        old = termios.tcgetattr(sys.stdin)
-        tty.setcbreak(sys.stdin.fileno())
-        sys.stdout.write("\033[?25l\033[?1049h")  # hide cursor, alt screen
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):     # piped / logged: full frames
+        try:
+            while True:
+                lines = build(shutil.get_terminal_size((80, 24)).columns)
+                sys.stdout.write("\n" + "\r\n".join(lines) + "\r\n")
+                sys.stdout.flush()
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return
+
+    import termios, tty, signal
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    def _bye(*_):                                  # kill / closed terminal: still restore the tty
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _bye)
+    signal.signal(signal.SIGHUP, _bye)
+    # A window resize wakes the loop at once (self-pipe) instead of after the refresh interval.
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_w, False)
+    signal.signal(signal.SIGWINCH, lambda *_: None)
+    signal.set_wakeup_fd(wake_w)
+    mouse = os.environ.get("VIBE_MON_MOUSE", "1") != "0"
+    tty.setcbreak(fd)
+    sys.stdout.write("\033[?25l\033[?1049h" + (MOUSE_ON if mouse else ""))  # hide cursor, alt screen
+    off, lines, cols, due, page = 0, [], -1, 0.0, 10
     try:
         while True:
-            width = shutil.get_terminal_size((80, 24)).columns
-            lines = build(width)
-            out = "\033[H\033[2J" if istty else "\n"
-            sys.stdout.write(out + "\r\n".join(lines) + "\r\n")
-            sys.stdout.flush()
-            if istty:
-                r, _, _ = select.select([sys.stdin], [], [], interval)
-                if r:
-                    ch = sys.stdin.read(1)
-                    if ch in ("q", "Q"):
-                        break
+            size = shutil.get_terminal_size((80, 24))
+            if time.monotonic() >= due or size.columns != cols:
+                cols = size.columns
+                lines, due = build(cols), time.monotonic() + interval
+            head, body = lines[:HEADER_ROWS], lines[HEADER_ROWS:]
+            room = max(2, size.lines - len(head))
+            if len(body) > room:
+                room -= 1                          # bottom row: scroll position
+                off = max(0, min(off, len(body) - room))
+                view = body[off:off + room] + [c(DIM,
+                    f" rows {off + 1}-{off + room} of {len(body)}"
+                    f"   {'^' if off else ' '}{'v' if off + room < len(body) else ' '}"
+                    f"   arrows/jk  PgUp/PgDn  g/G  wheel  m mouse {'on' if mouse else 'off'}")]
             else:
-                time.sleep(interval)
+                off, view = 0, body
+            page = max(1, room - 1)
+            frame = [vclip(ln, cols) for ln in head + view]
+            # redraw in place (no full clear) so scrolling does not flicker
+            sys.stdout.write("\033[H" + "\r\n".join(ln + "\033[K" for ln in frame) + "\033[J")
+            sys.stdout.flush()
+            r, _, _ = select.select([fd, wake_r], [], [], max(0.0, due - time.monotonic()))
+            if wake_r in r:
+                os.read(wake_r, 512)
+            if fd in r:
+                data = os.read(fd, 1024).decode("utf-8", "replace")
+                if not data:
+                    break
+                was = mouse
+                off, mouse, quit_ = scroll_keys(data, off, page, mouse)
+                if quit_:
+                    break
+                if mouse != was:
+                    sys.stdout.write(MOUSE_ON if mouse else MOUSE_OFF)
     except KeyboardInterrupt:
         pass
     finally:
-        if istty and old is not None:
-            import termios
-            sys.stdout.write("\033[?25h\033[?1049l")  # show cursor, leave alt screen
-            sys.stdout.flush()
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old)
+        sys.stdout.write(MOUSE_OFF + "\033[?25h\033[?1049l")  # mouse off, show cursor, leave alt screen
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 if __name__ == "__main__":
     main()
