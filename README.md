@@ -50,6 +50,7 @@ vibe [tool] [label] [args...]
 - `vibe --kill NAME` / `-k`  kill a session
 - `vibe --rename OLD LBL`/`-r` rename (keeps the `tool-` prefix)
 - `vibe --revive NAME`       reopen the tool in a pane where it died (see below)
+- `vibe --restore`           rebuild sessions lost with the tmux server, reopen ended Claude panes (see below)
 - `vibe mon`                 live agent + job monitor (see below)
 
 Sessions are named `<tool>-<label>` (or `<tool>-<n>` when unnamed). Attaching uses
@@ -64,14 +65,51 @@ dead even though the shell behind it still runs.
 
 A pane started by `vibe` catches this: when the tool is killed by a signal it resets the
 terminal modes, prints which signal, and waits. Press Enter to reopen it in the same
-folder with its resume picker (`claude --resume`, `codex resume`; other tools are rerun
-as they were), or `s` + Enter for a plain shell. A normal exit (or Ctrl-C) drops to a
-shell as before. It uses the picker rather than `--continue` because several sessions
-often share one project folder, and "the most recent conversation" may belong to another.
+folder: Claude with the conversation the pane ran last (from the session record, below),
+else the resume picker (`claude --resume`, `codex resume`; other tools are rerun as they
+were); or `s` + Enter for a plain shell. A normal exit (or Ctrl-C) drops to a shell as
+before. It never uses `--continue`, because several sessions often share one project
+folder and "the most recent conversation" may belong to another.
 
 For a pane started before this existed, or after choosing the plain shell, run
 `vibe --revive claude-myproj`: it replaces the idle pane with the same recovery loop in
 the pane's folder and attaches. It refuses a pane that still has something running.
+
+## When the node reboots or the tmux server dies
+
+tmux keeps its sessions in the node's memory, so a reboot (or a dead tmux server) ends all
+of them at once. vibe keeps a record of what ran where, in
+`~/.local/state/vibe/sessions.json` on the home filesystem, which survives the reboot: for
+every pane its session name, folder, tool and the Claude conversation running in it.
+`vibe-state` keeps it current from three places: every `vibe` command, `vibe mon` (every
+10 s), and a Claude Code `SessionStart` hook, which records the conversation whenever
+Claude starts, resumes or clears (`/clear` starts a new conversation):
+
+```json
+"hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "timeout": 10,
+  "command": "python3 ~/vibe/vibe-state hook 2>/dev/null || true" } ] } ] }
+```
+
+(in `~/.claude/settings.json`; use the absolute path of your clone). The hook prints
+nothing and always exits 0; it does nothing outside tmux or off the home node.
+
+After such a loss, the next `vibe` command lists the lost sessions once and asks:
+
+```
+vibe: sessions lost when the tmux server stopped (noticed 12-08 16:01):
+   1 claude-model              ~/projects/model           3f2a9c1e  last active 12-08 15:30
+   2 claude-paper              ~/projects/paper           a71d04b2  last active 12-08 15:12
+   - claude-model-2            ~/projects/model           3f2a9c1e  same conversation as claude-model
+Restore? [Enter/y = all, n = not now, numbers = only these, x = forget the lost ones] (later: vibe --restore):
+```
+
+Each chosen session is rebuilt under its old name, in its folder, with
+`claude --resume <its conversation>`, 4 s apart (the login node's task cap), without
+switching your terminal. A conversation already open elsewhere, or listed twice, is not
+reopened a second time. `vibe --restore` shows the same list any time, plus living Claude
+panes whose Claude has ended (reopened in place). `vibe mon` shows `N lost sessions: vibe
+--restore` in its title line while there are any. A session closed while its tmux server
+keeps running is dropped from the record, so it is never offered.
 
 ## vibe mon
 
@@ -114,7 +152,9 @@ A compact, always-on dashboard meant to sit in a corner terminal:
   since the monitor started is shown in red.
 - **THROUGHPUT** - recent output-token rate, a *relative* activity signal (see LIMITS for why
   it is not the official rate-limit percentage).
-- **SLURM**   - your running and pending jobs (`squeue`), with node and elapsed time.
+- **SLURM**   - your running and pending jobs (`squeue`), with node and elapsed time; jobs in
+  other states (completing, configuring, ...) are listed too. If `squeue` fails, the panel shows
+  its error instead of an empty list.
 - **NODES**   - reachability of the login nodes and whether the home-node anchor resolves.
 
 ```bash
@@ -125,7 +165,11 @@ VIBE_NODES="submit01 submit02 submit03 submit04" vibe mon   # override the node 
 
 The panels auto-arrange into 1-3 equal-width columns to fill the terminal width (balanced,
 shortest-column first); make the window wider and they reflow into more columns, narrower and
-they stack. Quit with `q` or `Ctrl-C`.
+they stack. When the dashboard is taller than the window it scrolls: arrows or `j`/`k` by a
+row, PgUp/PgDn or Space by a page, `g`/`G` to the top/bottom, or the mouse wheel; the title
+line stays put and the bottom row shows the position. The wheel needs mouse reporting (tmux
+would otherwise take it for its copy mode), so hold Shift to select text, or press `m` to
+toggle the mouse off (`VIBE_MON_MOUSE=0` starts with it off). Quit with `q` or `Ctrl-C`.
 
 ## How the home-node model works
 

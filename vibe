@@ -15,6 +15,11 @@
 # in the same directory, so the session never has to be killed.
 #   vibe --revive claude-myproj   do the same for a pane whose tool is gone (older
 #                                 sessions, or after choosing the plain shell)
+#   vibe --restore           rebuild sessions lost with the tmux server (node reboot, crash)
+#                            and reopen panes whose Claude has ended; after such a loss the
+#                            next vibe command offers this once by itself.
+# vibe-state records which Claude conversation runs in which session (every vibe command,
+# vibe mon, and a Claude SessionStart hook), so Claude panes reopen the exact conversation.
 #
 # All sessions live on one node ($HOME_NODE) so they survive reconnects and
 # landing on a different login node. Set HOME_NODE="" to use the current node.
@@ -53,6 +58,10 @@ fi
 
 # --- from here we're on the session's home node ---
 
+VS="$(dirname "$(readlink -f "$0")")/vibe-state"     # session record (see vibe-state)
+export VIBE_HOME_SHORT="$HOME_SHORT"
+python3 "$VS" sync >/dev/null 2>&1 || true
+
 enter() {       # $1 = session name (switch if inside tmux, else attach)
   # attach -d detaches any stale/other client first, so you never end up with
   # two differently-sized clients on one session (the usual cause of garbled,
@@ -81,7 +90,7 @@ resume_cmd() {  # $1 = tool, rest = its original args
 # `exec $SHELL` hits "Stale file handle" on ~/.bashrc. `cd` by path after the wait
 # picks up a fresh handle. SIGINT (130) counts as a normal exit.
 wrap() {        # $1 = quoted first command, $2 = quoted resume command
-  printf 'c=(%s); r=(%s)\n' "$1" "$2"
+  printf 'c=(%s); r=(%s); vs=%q\n' "$1" "$2" "$VS"
   cat <<'EOF'
 d=$PWD
 while :; do
@@ -91,17 +100,55 @@ while :; do
   (( rc < 128 || rc == 130 )) && break
   printf '\n[vibe] %s died from signal %d at %s.\n' "${c[0]}" $((rc - 128)) "$(date +%H:%M:%S)"
   while :; do
-    printf '[vibe] Enter = reopen with "%s" in %s, s + Enter = plain shell: ' "${r[*]}" "$d"
+    printf '[vibe] Enter = reopen in %s, s + Enter = plain shell: ' "$d"
     read -r a || break 2
     [[ $a == s* ]] && break 2
     cd -- "$d" 2>/dev/null && break
     printf '[vibe] %s is not reachable yet, wait a moment.\n' "$d"
   done
   c=("${r[@]}")
+  # Claude: the conversation this pane ran last (vibe-state record) rather than the picker
+  if [[ ${c[0]} == claude && -n ${TMUX_PANE:-} ]] && id=$(python3 "$vs" conv "$TMUX_PANE" 2>/dev/null); then
+    c=(claude --resume "$id")
+  fi
+  printf '[vibe] %s\n' "${c[*]}"
 done
 cd -- "$d" 2>/dev/null
 exec "$SHELL"
 EOF
+}
+
+# Rebuild lost sessions / reopen ended Claude panes, as chosen in vibe-state's list.
+# Never switches the terminal; Claude starts are 4 s apart (login-node task cap).
+restore() {     # $1 = --auto (offer once after a loss, lost sessions only) or empty
+  local rows action sess cwd t conv pane first cmd n=0 built=()
+  rows="$(python3 "$VS" choose ${1:+"$1"})" || return 0
+  [[ -n "$rows" ]] || return 0
+  while IFS=$'\t' read -r action sess cwd t conv pane; do
+    if (( n > 0 )); then sleep 4; fi
+    n=$((n + 1))
+    case "$t" in
+      claude) if [[ -n "$conv" ]]; then first="$(printf '%q ' claude --resume "$conv")"; else first="$(resume_cmd claude)"; fi
+              cmd="$(wrap "$first" "$(resume_cmd claude)")" ;;
+      codex)  cmd="$(wrap "$(resume_cmd codex)" "$(resume_cmd codex)")" ;;
+      *)      cmd="" ;;
+    esac
+    [[ -d "$cwd" ]] || cwd="$HOME"
+    if [[ "$action" == reopen ]]; then
+      tmux respawn-pane -k -t "$pane" -c "$cwd" ${cmd:+"$cmd"}
+      echo "vibe: reopened $sess (${conv:0:8}) in $cwd" >&2
+    else
+      if tmux has-session -t "=$sess" 2>/dev/null; then
+        tmux new-window -d -t "=$sess:" -c "$cwd" ${cmd:+"$cmd"}
+      else
+        tmux new-session -d -s "$sess" -c "$cwd" ${cmd:+"$cmd"}
+      fi
+      built+=("$sess")
+      echo "vibe: rebuilt $sess (${conv:0:8}${conv:+ }$t) in $cwd" >&2
+    fi
+  done <<< "$rows"
+  if (( ${#built[@]} > 0 )); then python3 "$VS" done "${built[@]}" || true; fi
+  echo "vibe: $n restored; open one with: vibe claude" >&2
 }
 
 # Management subcommands (run after the hop, so they act on $HOME_NODE):
@@ -118,25 +165,34 @@ case "$tool" in
     fi
     t="${s%%-*}"
     cmd=(); dirarg=()
-    if [[ "$t" != "$s" && "$t" != work ]]; then cmd=("$(wrap "$(resume_cmd "$t")" "$(resume_cmd "$t")")"); fi
+    first="$(resume_cmd "$t")"
+    if [[ "$t" == claude ]] && id="$(python3 "$VS" conv "=$s" 2>/dev/null)"; then first="$(printf '%q ' claude --resume "$id")"; fi
+    if [[ "$t" != "$s" && "$t" != work ]]; then cmd=("$(wrap "$first" "$(resume_cmd "$t")")"); fi
     if [[ -n "$pdir" ]]; then dirarg=(-c "$pdir"); fi
     tmux respawn-pane -k -t "=$s:" "${dirarg[@]}" "${cmd[@]}"
     echo "vibe: revived '$s' in ${pdir:-its start folder}" >&2
     enter "$s" ;;
+  --restore)
+    restore; exit 0 ;;
   --mon|mon|-m)
     export VIBE_HOME_SHORT="$HOME_SHORT"
     exec python3 "$(dirname "$(readlink -f "$0")")/vibe-mon" "$@" ;;
   --ls|-l)
     tmux ls 2>/dev/null || echo "(no sessions)"; exit 0 ;;
   --kill|-k)
-    tmux kill-session -t "=${1:?usage: vibe --kill <session>}" && echo "vibe: killed '$1'"; exit 0 ;;
+    tmux kill-session -t "=${1:?usage: vibe --kill <session>}" && echo "vibe: killed '$1'"
+    python3 "$VS" sync >/dev/null 2>&1 || true; exit 0 ;;
   --rename|-r)
     old="${1:?usage: vibe --rename <session> <new-label>}"
     lbl="${2:?usage: vibe --rename <session> <new-label>}"; lbl="${lbl//[^a-zA-Z0-9_-]/_}"
     pfx="${old%%-*}"                    # keep the <tool>- prefix so it stays in the picker
     if [[ "$pfx" != "$old" ]]; then new="${pfx}-${lbl}"; else new="$lbl"; fi
-    tmux rename-session -t "=$old" "$new" && echo "vibe: renamed '$old' -> '$new'"; exit 0 ;;
+    tmux rename-session -t "=$old" "$new" && echo "vibe: renamed '$old' -> '$new'"
+    python3 "$VS" sync >/dev/null 2>&1 || true; exit 0 ;;
 esac
+
+# After a reboot / dead tmux server: offer once to rebuild what was lost.
+if [[ -t 0 && -t 2 ]]; then restore --auto; fi
 
 # Optional explicit label: first remaining arg. Rest = args to the tool.
 label=""

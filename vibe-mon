@@ -160,6 +160,21 @@ def agent_stats(session_id):
     return {"path": path, "last_ts": last_ts, "doing": doing, "recent_tok": recent_tok,
             "tail_tok": tail_tok, "model": model, "branch": branch, "ctx": ctx}
 
+VIBE_STATE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vibe-state")
+_vstate = {"t": 0.0, "lost": 0}
+def vibe_state_sync(every=10):
+    """Keep vibe's session record current (see vibe-state); returns how many lost sessions
+    could be rebuilt with vibe --restore. Runs at most every `every` seconds."""
+    if time.time() - _vstate["t"] >= every:
+        _vstate["t"] = time.time()
+        try:
+            r = subprocess.run([sys.executable, VIBE_STATE, "sync", "--count"],
+                               capture_output=True, text=True, timeout=8)
+            _vstate["lost"] = int(r.stdout.strip() or 0)
+        except Exception:
+            pass
+    return _vstate["lost"]
+
 def squeue_jobs():
     try:
         r = subprocess.run(
@@ -683,8 +698,10 @@ def build(width):
         socket.gethostbyname(home_fqdn); anchor = c(GRN, "ok")
     except Exception:
         anchor = c(RED, "UNRESOLVED")
+    lost = vibe_state_sync()
     header = [
-        f" vibe mon  {c(BOLD, socket.gethostname())}  {now_utc().astimezone().strftime('%H:%M:%S')}  home={home_short}[{anchor}]",
+        f" vibe mon  {c(BOLD, socket.gethostname())}  {now_utc().astimezone().strftime('%H:%M:%S')}  home={home_short}[{anchor}]"
+        + (c(YEL, f"  {lost} lost session{'s' if lost != 1 else ''}: vibe --restore") if lost else ""),
         c(GRY, "-" * min(width, 118)),
     ]
     panels = []

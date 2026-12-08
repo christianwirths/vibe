@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""vibe-state - remember which conversation runs in which vibe session, so the sessions can
+be rebuilt after the login node reboots or the tmux server dies (`vibe --restore`).
+
+The record ($VIBE_STATE, default ~/.local/state/vibe/sessions.json) lives on the home
+filesystem, which survives a reboot of the login node. For every pane of the tmux server
+last seen on the home node it keeps: session name, window/pane index, folder, tool, and the
+Claude conversation running in it (or last run in it, if that Claude has died). When that
+tmux server is gone (reboot, crash, kill-server), its panes move to "lost" until they are
+rebuilt or forgotten. A session closed while its tmux server keeps running is simply dropped.
+
+Kept current by every vibe command, by vibe mon (every 10 s), and by a Claude Code
+SessionStart hook (`vibe-state hook`), which records the conversation whenever Claude starts,
+resumes or clears; for that Claude process the hook's value wins over Claude's own record.
+
+  vibe-state sync [--count]     refresh the record; --count prints how many lost sessions can be rebuilt
+  vibe-state hook               SessionStart hook: hook JSON on stdin, pane from $TMUX_PANE; prints nothing
+  vibe-state choose [--auto]    list what can be rebuilt / reopened, ask, print the chosen rows (TSV)
+  vibe-state done SESSION...    drop rebuilt sessions from the lost list
+  vibe-state conv %PANE|=NAME   conversation recorded for a pane id or a session name
+"""
+import os, sys, json, glob, time, socket, subprocess, fcntl
+
+HOME = os.path.expanduser("~")
+STATE = os.environ.get("VIBE_STATE", os.path.join(HOME, ".local", "state", "vibe", "sessions.json"))
+SESS_DIR = os.environ.get("VIBE_CLAUDE_SESSIONS", os.path.join(HOME, ".claude", "sessions"))
+PROJ_DIR = os.path.join(HOME, ".claude", "projects")
+HOME_SHORT = os.environ.get("VIBE_HOME_SHORT", "submit03")   # "" = any node
+SHELLS = {"bash", "zsh", "sh", "fish", "tcsh", "csh"}
+
+
+def read1(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+MACHINE = read1("/etc/machine-id")
+BOOT = read1("/proc/sys/kernel/random/boot_id")
+
+
+def on_home_node():
+    return not HOME_SHORT or socket.gethostname().split(".")[0] == HOME_SHORT
+
+
+# --- record ------------------------------------------------------------------------------
+def empty():
+    return {"server": None, "panes": {}, "lost": {}, "lost_at": 0, "offered": 0}
+
+def load():
+    try:
+        with open(STATE) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return empty()
+    for k, v in empty().items():
+        st.setdefault(k, v)
+    return st
+
+def save(st):
+    tmp = f"{STATE}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+    os.replace(tmp, STATE)
+
+class Record:
+    """Locked read-modify-write of the record; writes only if something changed."""
+    def __enter__(self):
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        self.lk = open(STATE + ".lock", "a")
+        for _ in range(30):                      # never hang on a stuck lock (GPFS): ~3 s
+            try:
+                fcntl.flock(self.lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.1)
+            except OSError:
+                break
+        self.st = load()
+        self.orig = json.dumps(self.st, sort_keys=True)
+        return self.st
+    def __exit__(self, exc_type, *_):
+        try:
+            if exc_type is None and json.dumps(self.st, sort_keys=True) != self.orig:
+                save(self.st)
+        finally:
+            self.lk.close()
+
+
+# --- what runs now -------------------------------------------------------------------------
+def tmux(*args):
+    """(rc, stdout, stderr); rc None if tmux could not be run at all."""
+    try:
+        r = subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=5)
+        return r.returncode, r.stdout, r.stderr
+    except Exception as e:
+        return None, "", str(e)
+
+def server_id():
+    """Identity of the running tmux server; "" if none runs; None if unknown (tmux failed)."""
+    rc, out, err = tmux("list-sessions", "-F", "#{pid}:#{start_time}")
+    if rc == 0:
+        return f"{BOOT}:{out.split()[0]}" if out.strip() else ""
+    if rc is not None and ("no server running" in err or "error connecting" in err):
+        return ""
+    return None
+
+FMT = "\t".join(["#{pane_id}", "#{session_name}", "#{window_index}", "#{pane_index}",
+                 "#{pane_current_path}", "#{pane_current_command}", "#{pane_dead}",
+                 "#{session_created}"])
+
+def live_panes():
+    """pane id -> pane info of the running tmux server; None if tmux failed."""
+    rc, out, _ = tmux("list-panes", "-a", "-F", FMT)
+    if rc != 0:
+        return None
+    panes = {}
+    for ln in out.splitlines():
+        p = ln.split("\t")
+        if len(p) < 8:
+            continue
+        panes[p[0]] = {"session": p[1], "win": int(p[2] or 0), "pane": int(p[3] or 0),
+                       "path": p[4], "cmd": p[5], "dead": p[6] == "1", "created": int(p[7] or 0)}
+    return panes
+
+def proc_start(pid):
+    s = read1(f"/proc/{pid}/stat")
+    try:
+        return s.rsplit(")", 1)[1].split()[19]      # field 22: start time in clock ticks
+    except IndexError:
+        return None
+
+def live_claudes():
+    """From Claude's own records (~/.claude/sessions/<pid>.json) of processes alive on this
+    machine: pane id -> {conv, cwd, pid}, and conversation id -> tmux session it is open in."""
+    by_pane, open_convs = {}, {}
+    for f in glob.glob(os.path.join(SESS_DIR, "*.json")):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        dom = str(d.get("pidDomain") or "")
+        if MACHINE and dom and f":{MACHINE}:" not in dom:
+            continue                                   # another login node
+        pid, conv = d.get("pid"), d.get("sessionId")
+        if not pid or not conv:
+            continue
+        ps = proc_start(pid)
+        if ps is None or (d.get("procStart") and str(d["procStart"]) != ps):
+            continue                                   # dead, or the pid was reused
+        t = str(d.get("tmux") or "")                   # "session:@win.%pane"
+        open_convs[conv] = t.split(":")[0] if t else f"pid {pid}"
+        if "%" in t:
+            by_pane["%" + t.rsplit("%", 1)[1]] = {"conv": conv, "cwd": d.get("cwd"), "pid": pid}
+    return by_pane, open_convs
+
+def tool_of(session):
+    t = session.split("-", 1)[0] if "-" in session else ""
+    return t if t in ("claude", "codex") else "shell"
+
+
+# --- sync ----------------------------------------------------------------------------------
+def sync(st, hook=None):
+    """Bring the record in line with the tmux server on this node. hook = (pane, conv, cwd, pid)."""
+    if not on_home_node():
+        return
+    sid = server_id()
+    if sid is None:
+        return                                         # tmux failed: change nothing
+    if st["server"] != sid:
+        if st["panes"]:                                # that server is gone: its panes are lost
+            lost = {}
+            for e in st["panes"].values():
+                lost.setdefault(e["session"], []).append(e)
+            st["lost"].update(lost)                    # per name, the newer loss wins
+            st["lost_at"] = int(time.time())
+        st["server"], st["panes"] = sid, {}
+    if not sid:
+        return
+    panes = live_panes()
+    if panes is None:
+        return
+    claudes, open_convs = live_claudes()
+    for name in list(st["lost"]):                      # conversation open again somewhere: nothing to restore
+        st["lost"][name] = [e for e in st["lost"][name] if not e.get("conv") or e["conv"] not in open_convs]
+        if not st["lost"][name]:
+            del st["lost"][name]
+    new = {}
+    for pid_, p in panes.items():
+        e = dict(st["panes"].get(pid_) or {})
+        e.update(session=p["session"], win=p["win"], pane=p["pane"], created=p["created"])
+        cl = claudes.get(pid_)
+        if hook and hook[0] == pid_:
+            e.update(tool="claude", conv=hook[1], cwd=hook[2] or p["path"], alive=True, hook_pid=hook[3])
+        elif cl:
+            e.update(tool="claude", alive=True, cwd=cl["cwd"] or p["path"])
+            if e.get("hook_pid") != cl["pid"]:         # the hook is authoritative for its own process
+                e["conv"] = cl["conv"]
+                e.pop("hook_pid", None)
+        else:
+            e["alive"] = False
+            e.setdefault("tool", tool_of(p["session"]))
+            if not e.get("conv"):
+                e["cwd"] = p["path"]                   # no conversation: follow the shell
+        e.setdefault("cwd", p["path"])
+        new[pid_] = e
+    st["panes"] = new
+
+
+# --- restore list --------------------------------------------------------------------------
+def last_active(conv):
+    if not conv:
+        return ""
+    fs = glob.glob(os.path.join(PROJ_DIR, "*", conv + ".jsonl"))
+    if not fs:
+        return ""
+    return time.strftime("%m-%d %H:%M", time.localtime(max(os.path.getmtime(f) for f in fs)))
+
+def rows_for(st, auto):
+    """Rows to offer. Rows with a "note" are shown but cannot be chosen."""
+    _, open_convs = live_claudes()
+    live = (live_panes() or {}) if st["server"] else {}
+    live_names = {p["session"] for p in live.values()}
+    rows, seen = [], {}
+    lost = sorted(st["lost"].items(), key=lambda kv: min(e.get("created", 0) for e in kv[1]))
+    for name, entries in lost:
+        for e in sorted(entries, key=lambda e: (e.get("win", 0), e.get("pane", 0))):
+            conv, note = e.get("conv") or "", ""
+            if conv and conv in open_convs:
+                note = f"already open in {open_convs[conv]}"
+            elif conv and conv in seen:
+                note = f"same conversation as {seen[conv]}"
+            elif name in live_names:
+                note = "a session with this name runs again"
+            if conv:
+                seen.setdefault(conv, name)
+            rows.append({"action": "rebuild", "session": name, "cwd": e.get("cwd") or HOME,
+                         "tool": e.get("tool") or tool_of(name), "conv": conv, "pane": "",
+                         "note": note})
+    if not auto:                                       # living panes whose Claude has ended
+        for pid_, e in sorted(st["panes"].items(), key=lambda kv: kv[1].get("created", 0)):
+            p = live.get(pid_)
+            conv = e.get("conv") or ""
+            if not (p and conv and e.get("tool") == "claude" and not e.get("alive")):
+                continue
+            if not (p["dead"] or p["cmd"] in SHELLS):
+                continue                               # something else runs there: leave it
+            note = f"already open in {open_convs[conv]}" if conv in open_convs else ""
+            rows.append({"action": "reopen", "session": p["session"], "cwd": e.get("cwd") or p["path"],
+                         "tool": "claude", "conv": conv, "pane": pid_, "note": note})
+    return rows
+
+def short(p, n=30):
+    p = (p or "").replace(HOME, "~")
+    return p if len(p) <= n else "..." + p[-(n - 3):]
+
+def choose(auto):
+    with Record() as st:
+        sync(st)
+        if auto and st["offered"] == st["lost_at"]:
+            return []
+        rows = rows_for(st, auto)
+        ok = [r for r in rows if not r["note"]]
+        if auto:
+            if not any(r["action"] == "rebuild" for r in ok):
+                return []
+            st["offered"] = st["lost_at"]              # offer once per loss; vibe --restore any time
+    err = sys.stderr
+    if not ok:
+        print("vibe: nothing to restore." if not rows else "vibe: nothing that can be restored:", file=err)
+        for r in rows:
+            print(f"      {r['session']:24s} {r['note']}", file=err)
+        return []
+    when = time.strftime("%m-%d %H:%M", time.localtime(st["lost_at"])) if st["lost_at"] else "?"
+    if any(r["action"] == "rebuild" for r in rows):
+        print(f"vibe: sessions lost when the tmux server stopped (noticed {when}):", file=err)
+    i = 0
+    for r in rows:
+        if not r["note"]:
+            i += 1
+            r["n"] = i
+        lab = "reopen" if r["action"] == "reopen" else ""
+        what = (r["conv"][:8] or "picker") if r["tool"] == "claude" else r["tool"]
+        la = last_active(r["conv"])
+        tail = r["note"] or (f"last active {la}" if la else "")
+        num = f"{r['n']:3d}" if not r["note"] else "  -"
+        print(f" {num} {r['session']:24s} {lab:6s} {short(r['cwd']):30s} {what:8s}  {tail}", file=err)
+    print("Restore? [Enter/y = all, n = not now, numbers = only these, x = forget the lost ones]"
+          + (" (later: vibe --restore)" if auto else "") + ": ", end="", file=err, flush=True)
+    try:
+        ans = sys.stdin.readline().strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        ans = "n"
+    if ans in ("", "y", "yes"):
+        pick = ok
+    elif ans == "x":
+        with Record() as st2:
+            st2["lost"] = {}
+        print("vibe: forgot the lost sessions.", file=err)
+        return []
+    elif ans.replace(",", " ").replace(" ", "").isdigit():
+        want = {int(x) for x in ans.replace(",", " ").split()}
+        pick = [r for r in ok if r["n"] in want]
+    else:
+        return []
+    return pick
+
+
+# --- entry points ------------------------------------------------------------------------
+def claude_ancestor():
+    """pid of the Claude process that ran this hook (first ancestor with a session record)."""
+    pid = os.getppid()
+    for _ in range(6):
+        if pid <= 1:
+            break
+        if os.path.exists(os.path.join(SESS_DIR, f"{pid}.json")) or read1(f"/proc/{pid}/comm") == "claude":
+            return pid
+        s = read1(f"/proc/{pid}/stat")
+        try:
+            pid = int(s.rsplit(")", 1)[1].split()[1])
+        except (IndexError, ValueError):
+            break
+    return None
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "sync"
+    if cmd == "hook":
+        try:                                           # never disturb Claude: silent, exit 0
+            data = json.loads(sys.stdin.read() or "{}")
+            pane, conv = os.environ.get("TMUX_PANE"), data.get("session_id")
+            if pane and conv and on_home_node():
+                with Record() as st:
+                    sync(st, (pane, conv, data.get("cwd"), claude_ancestor()))
+        except Exception:
+            pass
+        return 0
+    if cmd == "sync":
+        with Record() as st:
+            sync(st)
+            n = len({r["session"] for r in rows_for(st, True) if not r["note"]}) if "--count" in argv else None
+        if n is not None:
+            print(n)
+        return 0
+    if cmd == "choose":
+        for r in choose("--auto" in argv):
+            print("\t".join([r["action"], r["session"], r["cwd"], r["tool"], r["conv"], r["pane"]]))
+        return 0
+    if cmd == "done":
+        with Record() as st:
+            for name in argv[2:]:
+                st["lost"].pop(name, None)
+        return 0
+    if cmd == "conv":
+        key = argv[2] if len(argv) > 2 else os.environ.get("TMUX_PANE", "")
+        st = load()
+        if key.startswith("="):
+            es = sorted((e for e in st["panes"].values() if e.get("session") == key[1:]),
+                        key=lambda e: (e.get("win", 0), e.get("pane", 0)))
+        else:
+            es = [st["panes"].get(key) or {}]
+        conv = next((e.get("conv") for e in es if e.get("conv")), "")
+        if conv:
+            print(conv)
+        return 0 if conv else 1
+    print(__doc__, file=sys.stderr)
+    return 2
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
