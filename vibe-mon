@@ -171,6 +171,11 @@ def squeue_jobs():
         return [], "no squeue"
     except Exception as e:
         return None, f"squeue err: {e}"
+    # A failing squeue (slurmctld busy or unreachable) prints nothing on stdout:
+    # report it instead of drawing an empty "0 run, 0 pend" panel.
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or "").strip().splitlines()
+        return None, f"squeue exit {r.returncode}: {msg[-1][:60] if msg else 'no output'}"
     jobs = []
     for ln in r.stdout.splitlines():
         parts = ln.split("|")
@@ -797,12 +802,21 @@ def build(width):
     else:
         run = [j for j in jobs if j["st"] == "RUNNING"]
         pend = [j for j in jobs if j["st"] == "PENDING"]
-        p = [c(BLU, f" SLURM ({len(run)} run, {len(pend)} pend)")]
-        for j in (run + pend)[:8]:
-            stc = c(GRN, "R") if j["st"] == "RUNNING" else c(YEL, "P")
+        # CONFIGURING, COMPLETING, SUSPENDED, ...: listed too, not silently dropped
+        other = [j for j in jobs if j["st"] not in ("RUNNING", "PENDING")]
+        head = f" SLURM ({len(run)} run, {len(pend)} pend" + (f", {len(other)} other)" if other else ")")
+        p = [c(BLU, head)]
+        shown = run + other + pend
+        for j in shown[:8]:
+            if j["st"] == "RUNNING":
+                stc = c(GRN, "R")
+            elif j["st"] == "PENDING":
+                stc = c(YEL, "P")
+            else:
+                stc = c(CYN, j["st"][:1] or "?")
             p.append("  " + stc + " " + vpad(j["id"], 11) + vpad(j["name"], 15) + f"{j['time']:>7} " + j["reason"][:13])
-        if len(run) + len(pend) > 8:
-            p.append(c(DIM, f"  ... +{len(run)+len(pend)-8} more"))
+        if len(shown) > 8:
+            p.append(c(DIM, f"  ... +{len(shown)-8} more"))
         panels.append(p)
 
     # NODES
